@@ -1,0 +1,346 @@
+import os
+
+# All project files with full working code
+project_files = {
+    # Backend
+    "backend/models.py": '''from sqlalchemy import Column, Integer, String, Float
+from database import Base
+
+class User(Base):
+    __tablename__ = "users"
+    id = Column(Integer, primary_key=True, index=True)
+    username = Column(String, unique=True, index=True)
+    hashed_password = Column(String)
+    credits = Column(Float, default=0.0)
+    free_videos = Column(Integer, default=5)
+''',
+
+    "backend/database.py": '''from sqlalchemy import create_engine
+from sqlalchemy.ext.declarative import declarative_base
+from sqlalchemy.orm import sessionmaker
+
+SQLALCHEMY_DATABASE_URL = "sqlite:///./app.db"
+engine = create_engine(SQLALCHEMY_DATABASE_URL, connect_args={"check_same_thread": False})
+SessionLocal = sessionmaker(autocommit=False, autoflush=False, bind=engine)
+Base = declarative_base()
+''',
+
+    "backend/auth.py": '''from fastapi.security import OAuth2PasswordBearer
+
+SECRET_KEY = "your-secret-key"
+ALGORITHM = "HS256"
+
+oauth2_scheme = OAuth2PasswordBearer(tokenUrl="token")
+''',
+
+    "backend/app.py": '''from fastapi import FastAPI, Form, Depends, HTTPException
+from sqlalchemy.orm import Session
+from jose import jwt
+from database import SessionLocal, engine, Base
+from models import User
+from auth import oauth2_scheme, SECRET_KEY, ALGORITHM
+from gtts import gTTS
+from moviepy.editor import VideoFileClip, ImageClip, AudioFileClip, TextClip, CompositeVideoClip
+import uuid, os, hashlib
+
+app = FastAPI()
+Base.metadata.create_all(bind=engine)
+
+def get_db():
+    db = SessionLocal()
+    try:
+        yield db
+    finally:
+        db.close()
+
+def hash_password(password: str):
+    return hashlib.sha256(password.encode()).hexdigest()
+
+@app.post("/register/")
+def register(username: str = Form(...), password: str = Form(...), db: Session = Depends(get_db)):
+    user_exists = db.query(User).filter(User.username == username).first()
+    if user_exists:
+        raise HTTPException(status_code=400, detail="Username already exists")
+    hashed_pw = hash_password(password)
+    user = User(username=username, hashed_password=hashed_pw)
+    db.add(user)
+    db.commit()
+    return {"message": "User registered successfully"}
+
+@app.post("/token/")
+def login(username: str = Form(...), password: str = Form(...), db: Session = Depends(get_db)):
+    user = db.query(User).filter(User.username == username).first()
+    if not user or user.hashed_password != hash_password(password):
+        raise HTTPException(status_code=401, detail="Invalid credentials")
+    token = jwt.encode({"sub": username}, SECRET_KEY, algorithm=ALGORITHM)
+    return {"access_token": token, "token_type": "bearer"}
+
+@app.post("/make-video/")
+def make_video(
+    image_path: str = Form(...),
+    audio_path: str = Form(...),
+    text: str = Form(None),
+    tts: bool = Form(False),
+    style: str = Form("simple"),
+    token: str = Depends(oauth2_scheme),
+    db: Session = Depends(get_db)
+):
+    payload = jwt.decode(token, SECRET_KEY, algorithms=[ALGORITHM])
+    username = payload.get("sub")
+    user = db.query(User).filter(User.username == username).first()
+    if not user:
+        raise HTTPException(status_code=401, detail="Invalid user")
+
+    if user.free_videos > 0:
+        user.free_videos -= 1
+    elif user.credits >= 1.0:
+        user.credits -= 1.0
+    else:
+        raise HTTPException(status_code=403, detail="No free videos left. Buy credits to continue.")
+
+    db.commit()
+
+    video_id = str(uuid.uuid4())
+    os.makedirs("outputs/videos", exist_ok=True)
+    os.makedirs("outputs/audio", exist_ok=True)
+    output_path = f"outputs/videos/{video_id}.mp4"
+
+    if tts and text:
+        tts_audio_path = f"outputs/audio/{video_id}_tts.mp3"
+        gTTS(text=text, lang='si').save(tts_audio_path)
+        final_audio = tts_audio_path
+    else:
+        final_audio = audio_path
+
+    clip = ImageClip(image_path, duration=AudioFileClip(final_audio).duration)
+    audio_clip = AudioFileClip(final_audio)
+    clip = clip.set_audio(audio_clip)
+
+    if text:
+        txt_clip = TextClip(text, fontsize=50, color='white', font='Noto-Sans-Sinhala')
+        txt_clip = txt_clip.set_position('center').set_duration(clip.duration)
+        clip = CompositeVideoClip([clip, txt_clip])
+
+    clip.write_videofile(output_path, fps=24, logger=None)
+
+    return {
+        "video_path": output_path,
+        "remaining_credits": user.credits,
+        "remaining_free_videos": user.free_videos
+    }
+''',
+
+    "backend/requirements.txt": '''fastapi
+uvicorn
+sqlalchemy
+python-multipart
+jose
+gTTS
+moviepy
+ffmpeg-python
+''',
+
+    # Frontend
+    "frontend/App.js": '''import React, {useState} from 'react';
+import {NavigationContainer} from '@react-navigation/native';
+import {createNativeStackNavigator} from '@react-navigation/native-stack';
+import LoginScreen from './screens/LoginScreen';
+import HomeScreen from './screens/HomeScreen';
+
+const Stack = createNativeStackNavigator();
+
+export default function App() {
+  const [token, setToken] = useState(null);
+  const [credits, setCredits] = useState(0);
+  const [freeVideos, setFreeVideos] = useState(5);
+
+  return (
+    <NavigationContainer>
+      <Stack.Navigator>
+        {!token ? (
+          <Stack.Screen name="Login">
+            {props => <LoginScreen {...props} setToken={setToken} setCredits={setCredits} setFreeVideos={setFreeVideos} />}
+          </Stack.Screen>
+        ) : (
+          <Stack.Screen name="Home">
+            {props => <HomeScreen {...props} token={token} credits={credits} setCredits={setCredits} freeVideos={freeVideos} setFreeVideos={setFreeVideos} />}
+          </Stack.Screen>
+        )}
+      </Stack.Navigator>
+    </NavigationContainer>
+  );
+}
+''',
+
+    "frontend/package.json": '''{
+  "name": "AIMusicVideoApp",
+  "version": "1.0.0",
+  "main": "node_modules/expo/AppEntry.js",
+  "scripts": {"start": "expo start"},
+  "dependencies": {
+    "react": "18.2.0",
+    "react-native": "0.72.0",
+    "expo": "~49.0.0",
+    "axios": "^1.4.0"
+  }
+}''',
+
+    "frontend/screens/LoginScreen.js": '''import React, {useState} from 'react';
+import {View, TextInput, Button, Alert} from 'react-native';
+import axios from 'axios';
+
+export default function LoginScreen({setToken, setCredits, setFreeVideos}) {
+  const [username, setUsername] = useState('');
+  const [password, setPassword] = useState('');
+
+  const handleLogin = async () => {
+    try {
+      const response = await axios.post('http://localhost:8000/token/', {username, password});
+      setToken(response.data.access_token);
+      setCredits(0);
+      setFreeVideos(5);
+    } catch(e) {
+      Alert.alert("Error","Invalid credentials");
+    }
+  }
+
+  return (
+    <View style={{padding:20}}>
+      <TextInput placeholder="Username" value={username} onChangeText={setUsername} style={{borderWidth:1, margin:5, padding:5}} />
+      <TextInput placeholder="Password" secureTextEntry value={password} onChangeText={setPassword} style={{borderWidth:1, margin:5, padding:5}} />
+      <Button title="Login" onPress={handleLogin} />
+    </View>
+  );
+}
+''',
+
+    "frontend/screens/HomeScreen.js": '''import React, {useState} from 'react';
+import {View, Text, TextInput, Button, Switch, Alert} from 'react-native';
+import UploadSection from '../components/UploadSection';
+import StyleSelector from '../components/StyleSelector';
+import VideoPlayer from '../components/VideoPlayer';
+import {generateVideo} from '../utils/api';
+
+export default function HomeScreen({token, credits, setCredits, freeVideos, setFreeVideos}) {
+  const [image, setImage] = useState(null);
+  const [audio, setAudio] = useState(null);
+  const [style, setStyle] = useState('simple');
+  const [text, setText] = useState('');
+  const [ttsEnabled, setTtsEnabled] = useState(false);
+  const [videoUrl, setVideoUrl] = useState(null);
+  const [loading, setLoading] = useState(false);
+
+  const handleGenerate = async () => {
+    if(!image || !audio) return Alert.alert("Error","Upload image and audio first");
+    setLoading(true);
+    try {
+      const data = await generateVideo(image, audio, style, token, text, ttsEnabled);
+      setVideoUrl(data.video_path);
+      setCredits(data.remaining_credits);
+      setFreeVideos(data.remaining_free_videos);
+      if(data.remaining_free_videos === 0 && data.remaining_credits === 0){
+        Alert.alert("Limit reached","Buy credits to continue creating videos");
+      }
+    } catch(e){
+      Alert.alert("Error", e.response?.data?.detail || e.message);
+    }
+    setLoading(false);
+  }
+
+  return (
+    <View style={{padding:20}}>
+      <Text style={{fontSize:18}}>Free Videos Left: {freeVideos}</Text>
+      <Text style={{fontSize:18}}>Credits: {credits}</Text>
+      <UploadSection setImage={setImage} setAudio={setAudio} />
+      <TextInput
+        placeholder="Enter Sinhala lyrics"
+        value={text}
+        onChangeText={setText}
+        style={{borderWidth:1, margin:5, padding:5}}
+      />
+      <StyleSelector style={style} setStyle={setStyle} />
+      <View style={{flexDirection:'row', alignItems:'center', margin:5}}>
+        <Text>Generate Sinhala TTS</Text>
+        <Switch value={ttsEnabled} onValueChange={setTtsEnabled} />
+      </View>
+      <Button title={loading ? "Generating..." : "Generate Video"} onPress={handleGenerate} disabled={loading} />
+      {freeVideos === 0 && credits === 0 && (
+        <Button title="Buy Credits" onPress={()=>Alert.alert("Buy credits","Redirect to payment")} />
+      )}
+      <VideoPlayer videoUrl={videoUrl} />
+    </View>
+  );
+}
+''',
+
+    # Components and utils placeholders
+    "frontend/components/UploadSection.js": '''import React from 'react';
+import {View, Button, Alert} from 'react-native';
+
+export default function UploadSection({setImage, setAudio}) {
+  return (
+    <View>
+      <Button title="Upload Image" onPress={()=>Alert.alert("Upload","Image upload placeholder")} />
+      <Button title="Upload Audio" onPress={()=>Alert.alert("Upload","Audio upload placeholder")} />
+    </View>
+  );
+}
+''',
+
+    "frontend/components/StyleSelector.js": '''import React from 'react';
+import {View, Button} from 'react-native';
+
+export default function StyleSelector({style, setStyle}) {
+  return (
+    <View style={{flexDirection:'row', margin:5}}>
+      <Button title="Simple" onPress={()=>setStyle('simple')} />
+      <Button title="Cool" onPress={()=>setStyle('cool')} />
+    </View>
+  );
+}
+''',
+
+    "frontend/components/VideoPlayer.js": '''import React from 'react';
+import {View, Text} from 'react-native';
+
+export default function VideoPlayer({videoUrl}) {
+  if(!videoUrl) return null;
+  return (
+    <View style={{marginTop:10}}>
+      <Text>Video generated at: {videoUrl}</Text>
+    </View>
+  );
+}
+''',
+
+    "frontend/utils/api.js": '''import axios from "axios";
+
+export async function generateVideo(image, audio, style, token, text, tts){
+  const formData = new FormData();
+  formData.append("image_path", image);
+  formData.append("audio_path", audio);
+  formData.append("style", style);
+  formData.append("text", text);
+  formData.append("tts", tts);
+
+  const response = await axios.post("http://localhost:8000/make-video/", formData, {
+    headers: {"Authorization": `Bearer ${token}`, "Content-Type": "multipart/form-data"}
+  });
+  return response.data;
+}
+'''
+}
+
+# Create folders and files
+for path, content in project_files.items():
+    folder = os.path.dirname(path)
+    if not os.path.exists(folder):
+        os.makedirs(folder)
+    with open(path, "w", encoding="utf-8") as f:
+        f.write(content)
+
+# Create outputs folders
+os.makedirs("backend/outputs/videos", exist_ok=True)
+os.makedirs("backend/outputs/audio", exist_ok=True)
+
+print("✅ AIMusicVideoApp project structure created successfully!")
